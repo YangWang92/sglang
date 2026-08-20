@@ -1,12 +1,16 @@
 """Recirculation for Gemma3 (see RECIRCULATION.md).
 
-Recirculation adds no weights.  For each decoded token ``t`` it re-runs the upper
+Recirculation adds no weights.  For each input step ``t`` it re-runs the upper
 part of the stack for token ``t-1`` from a slightly perturbed residual stream and
 lets that pass **overwrite** token ``t-1``'s K/V, so that token ``t`` -- and every
 later token -- attends to a refined history.
 
-The step is two ordinary single-query-row forwards, pass 2 then pass 1; see the
-design note for why that avoids sglang's multi-token machinery entirely.
+Every step, in prefill and in decode alike, is two ordinary single-query-row
+forwards, pass 2 then pass 1; see the design note for why that avoids sglang's
+multi-token machinery entirely.  Prefill therefore walks the prompt one token at
+a time.  Layers ``0..dest`` are never refined, so they may still be computed for
+the whole prompt in one batched extend pass; that is what
+``SGLANG_RECIRC_PREFILL=batched_lower`` (the default) does.
 
 Enable by pointing the checkpoint's ``architectures`` at
 ``Gemma3RecirculationForCausalLM`` (or via ``SGLANG_EXTERNAL_MODEL_PACKAGE``) and
@@ -16,11 +20,14 @@ setting:
 
 Requires ``--disable-radix-cache`` (pass 2 mutates history, which must not be
 shared) and ``--disable-cuda-graph`` (the two-pass step is not captured yet).
+Recirculated prefill additionally needs one request at a time and an unchunked,
+uncached prompt.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 from typing import Optional
@@ -28,7 +35,7 @@ from typing import Optional
 import einops
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_req_to_token_pool,
@@ -39,6 +46,13 @@ from sglang.srt.models.gemma3_causal import Gemma3ForCausalLM
 logger = logging.getLogger(__name__)
 
 _EPS = 1e-6
+
+# Prefill strategies.  Both walk the prompt token by token above the destination
+# layer; they differ only in where layers 0..dest are computed.
+PREFILL_OFF = "off"
+PREFILL_SEQUENTIAL = "sequential"
+PREFILL_BATCHED_LOWER = "batched_lower"
+PREFILL_STRATEGIES = (PREFILL_OFF, PREFILL_SEQUENTIAL, PREFILL_BATCHED_LOWER)
 
 
 def mix_convex_ratio(
@@ -80,23 +94,63 @@ class RecirculationConfig:
         self.dest = int(os.environ.get("SGLANG_RECIRC_DEST", "-1"))
         self.alpha = float(os.environ.get("SGLANG_RECIRC_ALPHA", "0.0"))
         self.scheme = os.environ.get("SGLANG_RECIRC_SCHEME", "convex_ratio")
-        # Snapshotting the last prompt token lets the first decode step
-        # recirculate, but that token's K/V was written by a wide batched extend
-        # while pass 2 recomputes it as a single decode row -- different kernels
-        # and tiling, so the rewrite is not bit-identical even at alpha=0.
-        # Turning this off confines pass 2 to tokens written by identical
-        # single-row decode passes, which is what makes the alpha=0 parity check
-        # exact.
+        self.prefill = os.environ.get("SGLANG_RECIRC_PREFILL", PREFILL_BATCHED_LOWER)
+        # Only consulted when the prompt itself is not recirculated.  Snapshotting
+        # the last prompt token then lets the first decode step recirculate, but
+        # that token's K/V was written by a wide batched extend while pass 2
+        # recomputes it as a single decode row -- different kernels and tiling, so
+        # the rewrite is not bit-identical even at alpha=0.  A recirculated
+        # prefill has no such seam: it wrote that token from a single decode row
+        # too.
         self.from_prefill = os.environ.get("SGLANG_RECIRC_FROM_PREFILL", "1") != "0"
         # Report how much pass 2 actually changes the K/V it overwrites.  This is
         # the quantity the whole method rests on, and unlike end-to-end
         # log-probabilities it separates "rounding" from "wrong slot": a bad slot
         # index or position gives an O(1) change even at alpha=0.
         self.debug_kv = os.environ.get("SGLANG_RECIRC_DEBUG_KV", "0") != "0"
+        self.debug_kv_every = int(os.environ.get("SGLANG_RECIRC_DEBUG_KV_EVERY", "1"))
+
+    def refresh(self, num_layers: int) -> None:
+        """Re-read the run's settings from the file ``SGLANG_RECIRC_CONFIG`` names.
+
+        Loading the checkpoint takes minutes on a busy machine, so a harness that
+        wants several configurations rewrites that file between requests rather
+        than restarting the engine.  Only prefill re-reads it, which is also the
+        only safe point: the settings must not change under a request that is
+        already decoding against K/V written under the old ones.
+        """
+        path = os.environ.get("SGLANG_RECIRC_CONFIG")
+        if not path:
+            return
+        with open(path) as f:
+            over = json.load(f)
+        before = repr(self)
+        for key in ("source", "dest", "debug_kv_every"):
+            if key in over:
+                setattr(self, key, int(over[key]))
+        for key in ("scheme", "prefill"):
+            if key in over:
+                setattr(self, key, str(over[key]))
+        if "alpha" in over:
+            self.alpha = float(over["alpha"])
+        for key in ("from_prefill", "debug_kv"):
+            if key in over:
+                setattr(self, key, bool(over[key]))
+        self.validate(num_layers)
+        if repr(self) != before:
+            logger.warning("recirculation reconfigured: %s", self)
 
     @property
     def enabled(self) -> bool:
         return self.source > self.dest >= 0
+
+    @property
+    def recirculates_prefill(self) -> bool:
+        return self.prefill != PREFILL_OFF
+
+    @property
+    def snapshot_last_prompt_token(self) -> bool:
+        return self.recirculates_prefill or self.from_prefill
 
     def validate(self, num_layers: int) -> None:
         if not self.enabled:
@@ -108,12 +162,17 @@ class RecirculationConfig:
             )
         if self.scheme not in SCHEMES:
             raise ValueError(f"unknown scheme {self.scheme!r}, have {sorted(SCHEMES)}")
+        if self.prefill not in PREFILL_STRATEGIES:
+            raise ValueError(
+                f"unknown prefill strategy {self.prefill!r}, "
+                f"have {list(PREFILL_STRATEGIES)}"
+            )
 
     def __repr__(self) -> str:
         return (
             f"RecirculationConfig(source={self.source}, dest={self.dest}, "
             f"alpha={self.alpha}, scheme={self.scheme!r}, "
-            f"from_prefill={self.from_prefill})"
+            f"prefill={self.prefill!r}, from_prefill={self.from_prefill})"
         )
 
 
@@ -145,7 +204,7 @@ class ResidualSnapshots:
 
 
 class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
-    """Gemma3 with recirculation during decode.
+    """Gemma3 with recirculation during prefill and decode.
 
     Only the layer loop and the per-step orchestration change; weights, loading
     and the logits processor are inherited untouched.
@@ -181,10 +240,9 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
     ):
         """Run layers ``lo..hi-1``, returning ``(hidden, residual, captured)``.
 
-        ``captured[i]`` is the *residual stream* leaving layer ``i``.  Gemma3
-        keeps the stream split across two tensors and adds them inside the next
-        layer's fused add-RMSNorm, so the stream's value at a boundary is
-        ``hidden + residual``; it is cloned because that add is done in place.
+        ``captured[i]`` is the residual-stream *pair* leaving layer ``i``; the
+        halves are cloned because the next layer's fused add-RMSNorm sums them in
+        place.
         """
         rope_g, rope_l, positions = self._rope(hidden_states, positions)
         captured: dict[int, torch.Tensor] = {}
@@ -203,6 +261,16 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                     None if residual is None else residual.clone(),
                 )
         return hidden_states, residual, captured
+
+    def _snaps(self) -> ResidualSnapshots:
+        if self._snapshots is None:
+            self._snapshots = ResidualSnapshots(
+                get_req_to_token_pool().req_to_token.shape[0],
+                self.config.hidden_size,
+                device=self.model.embed_tokens.weight.device,
+                dtype=self.model.embed_tokens.weight.dtype,
+            )
+        return self._snapshots
 
     def _pass2_batch(self, forward_batch: ForwardBatch) -> ForwardBatch:
         """A one-row-per-sequence decode batch aimed at the *previous* token.
@@ -229,6 +297,41 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         fb.return_logprob = False
         return fb
 
+    def _prompt_token_batch(
+        self,
+        forward_batch: ForwardBatch,
+        positions: torch.Tensor,
+        idx: int,
+        kv_lens: torch.Tensor,
+        kv_lens_cpu: Optional[torch.Tensor],
+    ) -> ForwardBatch:
+        """A decode-shaped batch holding prompt token ``idx`` alone.
+
+        Both passes of the prompt walk use this, so pass 2 of token ``idx``
+        rebuilds *exactly* the batch pass 1 of token ``idx`` ran with -- same
+        positions, same ``seq_lens``, same slot.  At ``alpha=0`` that makes the
+        rewrite a bit-identical recomputation rather than merely a close one.
+        """
+        fb = copy.copy(forward_batch)
+        fb.forward_mode = ForwardMode.DECODE
+        fb.input_ids = (
+            None if forward_batch.input_ids is None
+            else forward_batch.input_ids[idx : idx + 1]
+        )
+        fb.positions = positions[idx : idx + 1]
+        fb.seq_lens = kv_lens[idx : idx + 1]
+        fb.seq_lens_cpu = None if kv_lens_cpu is None else kv_lens_cpu[idx : idx + 1]
+        fb.seq_lens_sum = idx + 1
+        fb.out_cache_loc = forward_batch.out_cache_loc[idx : idx + 1]
+        fb.extend_seq_lens = None
+        fb.extend_prefix_lens = None
+        fb.extend_start_loc = None
+        fb.extend_seq_lens_cpu = None
+        fb.extend_prefix_lens_cpu = None
+        fb.extend_logprob_start_lens_cpu = None
+        fb.return_logprob = False
+        return fb
+
     def _read_kv(self, loc: torch.Tensor) -> dict[int, torch.Tensor]:
         pool = get_token_to_kv_pool()
         out = {}
@@ -237,7 +340,7 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
             out[i] = pool.get_key_buffer(layer.layer_id)[loc].clone()
         return out
 
-    def _report_kv(self, before: dict[int, torch.Tensor], loc: torch.Tensor) -> None:
+    def _kv_delta(self, before: dict[int, torch.Tensor], loc: torch.Tensor) -> float:
         pool = get_token_to_kv_pool()
         worst = 0.0
         for i, old in before.items():
@@ -246,12 +349,46 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
             denom = old.float().abs().max().clamp_min(1e-6)
             rel = ((new.float() - old.float()).abs().max() / denom).item()
             worst = max(worst, rel)
+        return worst
+
+    def _note_kv(self, worst: float) -> None:
         self._kv_steps = getattr(self, "_kv_steps", 0) + 1
         self._kv_worst = max(getattr(self, "_kv_worst", 0.0), worst)
-        logger.warning(
-            "recirc pass2 step %d: max relative K change over rewritten layers "
-            "= %.3e (running max %.3e)", self._kv_steps, worst, self._kv_worst
+        every = max(1, self.recirc.debug_kv_every)
+        if self._kv_steps <= 4 or self._kv_steps % every == 0:
+            logger.warning(
+                "recirc pass2 step %d: max relative K change over rewritten layers "
+                "= %.3e (running max %.3e)",
+                self._kv_steps,
+                worst,
+                self._kv_worst,
+            )
+
+    def _pass2(
+        self,
+        batch: ForwardBatch,
+        hidden: torch.Tensor,
+        residual: torch.Tensor,
+        source: torch.Tensor,
+    ) -> None:
+        """Rewrite the K/V of the token ``batch`` points at, from a mixed stream."""
+        cfg = self.recirc
+        stream = hidden + residual
+        # The whole perturbation goes into the residual half, so pass 2 re-enters
+        # the stack exactly as pass 1 did and alpha=0 leaves the arithmetic
+        # untouched.
+        delta = SCHEMES[cfg.scheme](source, stream, cfg.alpha) - stream
+        before = self._read_kv(batch.out_cache_loc) if cfg.debug_kv else None
+        self._run_layers(
+            cfg.dest + 1,
+            len(self.model.layers),
+            hidden.clone(),
+            residual + delta,
+            batch.positions,
+            batch,
         )
+        if before is not None:
+            self._note_kv(self._kv_delta(before, batch.out_cache_loc))
 
     # ------------------------------------------------------------------ forward
     @torch.no_grad()
@@ -263,47 +400,47 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         input_embeds: torch.Tensor = None,
         **kwargs,
     ):
+        if forward_batch.forward_mode.is_extend():
+            self.recirc.refresh(len(self.model.layers))
         if not self.recirc.enabled:
-            return super().forward(input_ids, positions, forward_batch, input_embeds, **kwargs)
-
-        cfg = self.recirc
-        if self._snapshots is None:
-            self._snapshots = ResidualSnapshots(
-                get_req_to_token_pool().req_to_token.shape[0],
-                self.config.hidden_size,
-                device=self.model.embed_tokens.weight.device,
-                dtype=self.model.embed_tokens.weight.dtype,
+            return super().forward(
+                input_ids, positions, forward_batch, input_embeds, **kwargs
             )
-        snaps = self._snapshots
-        is_decode = forward_batch.forward_mode.is_decode()
-        backend = get_attn_backend()
+        if (
+            forward_batch.forward_mode.is_extend()
+            and self.recirc.recirculates_prefill
+        ):
+            return self._forward_recirculated_prefill(
+                input_ids, positions, forward_batch, input_embeds
+            )
+        return self._forward_one_row_per_sequence(
+            input_ids, positions, forward_batch, input_embeds
+        )
 
-        # ---- pass 2: refine token t-1's K/V, for requests that have a t-1 ----
+    def _forward_one_row_per_sequence(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor,
+    ):
+        """Decode (and non-recirculated prefill): pass 2 for `t-1`, then pass 1."""
+        cfg = self.recirc
+        snaps = self._snaps()
+        is_decode = forward_batch.forward_mode.is_decode()
+
         if is_decode:
             live = snaps.valid[forward_batch.req_pool_indices]
             if bool(live.all()):
                 pass2 = self._pass2_batch(forward_batch)
                 rows = forward_batch.req_pool_indices
-                h_d, r_d = snaps.hidden[rows], snaps.residual[rows]
-                stream = h_d + r_d
-                # The whole perturbation goes into the residual half, so pass 2
-                # re-enters the stack exactly as pass 1 did and alpha=0 leaves
-                # the arithmetic untouched.
-                delta = SCHEMES[cfg.scheme](snaps.source[rows], stream, cfg.alpha) - stream
                 # Attention metadata is planned per forward, so pass 2 needs its
                 # own plan and pass 1 needs the original restored afterwards.
+                backend = get_attn_backend()
                 backend.init_forward_metadata(pass2)
-                before = self._read_kv(pass2.out_cache_loc) if cfg.debug_kv else None
-                self._run_layers(
-                    cfg.dest + 1,
-                    len(self.model.layers),
-                    h_d,
-                    r_d + delta,
-                    pass2.positions,
-                    pass2,
+                self._pass2(
+                    pass2, snaps.hidden[rows], snaps.residual[rows], snaps.source[rows]
                 )
-                if before is not None:
-                    self._report_kv(before, pass2.out_cache_loc)
                 backend.init_forward_metadata(forward_batch)
             elif bool(live.any()):
                 # Mixed batch: some requests are on their first decode step.  Not
@@ -315,7 +452,6 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                     "--max-running-requests 1"
                 )
 
-        # ---- pass 1: the ordinary forward, snapshotting the two layers ----
         hidden_states = (
             self.model.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
@@ -336,7 +472,7 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
             rows = torch.arange(forward_batch.batch_size, device=hidden_states.device)
         else:
             rows = forward_batch.extend_start_loc + forward_batch.extend_seq_lens - 1
-        if is_decode or cfg.from_prefill:
+        if is_decode or cfg.snapshot_last_prompt_token:
             h_d, r_d = captured[cfg.dest]
             h_s, r_s = captured[cfg.source]
             snaps.store(
@@ -348,6 +484,124 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
 
         return self.logits_processor(
             input_ids, hidden_states, self.model.embed_tokens, forward_batch, None
+        )
+
+    def _forward_recirculated_prefill(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor,
+    ):
+        """Walk the prompt one token at a time, recirculating as decode does.
+
+        Layers ``0..dest`` are never rewritten by pass 2, so under
+        ``batched_lower`` they are computed for the whole prompt in one extend
+        pass -- bit-identical to the stock engine -- and only layers
+        ``dest+1..L-1`` are walked.  ``sequential`` walks every layer instead and
+        exists as the simpler reference for that shortcut.
+        """
+        cfg = self.recirc
+        snaps = self._snaps()
+        backend = get_attn_backend()
+        num_layers = len(self.model.layers)
+
+        if forward_batch.batch_size != 1:
+            raise NotImplementedError(
+                "recirculated prefill walks one request at a time; run with "
+                "--max-running-requests 1"
+            )
+        prefix = forward_batch.extend_prefix_lens_cpu
+        if prefix is not None and any(int(p) != 0 for p in prefix):
+            # A cached or previously-chunked prefix was written by some other
+            # forward, so this walk cannot own the whole history it refines.
+            raise NotImplementedError(
+                "recirculated prefill needs the whole prompt in one uncached "
+                "chunk; run with --disable-radix-cache and "
+                "--chunked-prefill-size -1"
+            )
+
+        embeds = (
+            self.model.embed_tokens(input_ids) if input_embeds is None else input_embeds
+        )
+        n = embeds.shape[0]
+        kv_lens = (positions + 1).to(forward_batch.seq_lens.dtype)
+        kv_lens_cpu = (
+            None
+            if forward_batch.seq_lens_cpu is None
+            else torch.arange(1, n + 1, dtype=forward_batch.seq_lens_cpu.dtype)
+        )
+
+        batched_lower = cfg.prefill == PREFILL_BATCHED_LOWER
+        if batched_lower:
+            _, _, captured = self._run_layers(
+                0,
+                cfg.dest + 1,
+                embeds,
+                None,
+                positions,
+                forward_batch,
+                capture=(cfg.dest,),
+            )
+            z_hidden, z_residual = captured[cfg.dest]
+
+        finals = torch.empty_like(embeds)
+        prev = None
+        for t in range(n):
+            if prev is not None:
+                pass2 = self._prompt_token_batch(
+                    forward_batch, positions, t - 1, kv_lens, kv_lens_cpu
+                )
+                backend.init_forward_metadata(pass2)
+                self._pass2(pass2, *prev)
+
+            pass1 = self._prompt_token_batch(
+                forward_batch, positions, t, kv_lens, kv_lens_cpu
+            )
+            backend.init_forward_metadata(pass1)
+            if batched_lower:
+                dest_pair = (
+                    z_hidden[t : t + 1].clone(),
+                    z_residual[t : t + 1].clone(),
+                )
+                hidden, residual, captured = self._run_layers(
+                    cfg.dest + 1,
+                    num_layers,
+                    dest_pair[0].clone(),
+                    dest_pair[1].clone(),
+                    pass1.positions,
+                    pass1,
+                    capture=(cfg.source,),
+                )
+            else:
+                hidden, residual, captured = self._run_layers(
+                    0,
+                    num_layers,
+                    embeds[t : t + 1].clone(),
+                    None,
+                    pass1.positions,
+                    pass1,
+                    capture=(cfg.dest, cfg.source),
+                )
+                h_d, r_d = captured[cfg.dest]
+                dest_pair = (h_d, torch.zeros_like(h_d) if r_d is None else r_d)
+            out, _ = self.model.norm(hidden, residual)
+            finals[t : t + 1] = out
+            h_s, r_s = captured[cfg.source]
+            prev = (
+                dest_pair[0],
+                dest_pair[1],
+                h_s if r_s is None else h_s + r_s,
+            )
+
+        # The first decode step's pass 2 will recompute the last prompt token,
+        # which pass 1 above wrote from an identical single-row decode batch, so
+        # there is no prefill/decode kernel seam left to cross.
+        snaps.store(forward_batch.req_pool_indices, *prev)
+        backend.init_forward_metadata(forward_batch)
+
+        return self.logits_processor(
+            input_ids, finals, self.model.embed_tokens, forward_batch, None
         )
 
 
