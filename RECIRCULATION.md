@@ -132,6 +132,24 @@ residual half.  Re-entering with a pre-summed tensor takes Gemma3's plain-norm
 path instead of its fused add-norm path; that alone cost exact parity at
 `alpha=0` (the earlier version differed by ~1.2e-2 relative on every rewrite).
 
+## Cost
+
+`gemma-3-1b-pt`, one request, 256 new tokens, triton backend, eager (CUDA graphs
+are off for both sides, so the absolute rates are well below a normal sglang
+deployment; the ratio is the meaningful number):
+
+| | tok/s | vs stock |
+| --- | --- | --- |
+| stock engine | 27.6 | 1.00x |
+| recirculation, dest=4 source=11 | 13.7 | **2.02x slower** |
+
+Pass 2 re-runs 21 of the 26 layers, so the floor for this destination is
+47/26 = 1.81x; the extra 12% is the per-step metadata replan and the extra
+kernel launches, neither of which is fundamental.  dest=4 is the most expensive
+useful setting -- cost falls as the destination deepens, while the quality gain
+also falls, so the trade-off is tunable.  Capturing the two-pass step in a CUDA
+graph is the obvious next win.
+
 ## Status
 
 Implemented: `python/sglang/srt/models/gemma3_recirculation.py`
