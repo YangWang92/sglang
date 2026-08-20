@@ -88,6 +88,50 @@ Then repeat with `alpha=0`, which must reproduce the *unmodified* sglang engine
 exactly -- the strongest check, since pass 2 is then a pure recomputation and any
 error in slot indexing, positions or masking shows up as a mismatch.
 
+## Verification results
+
+Measured on `gemma-3-1b-pt`, triton backend, bf16, greedy, 16 new tokens
+(`scripts/sglang_parity.py` in the Recirculation repo):
+
+| run | sum logprob | max per-token abs diff vs stock engine |
+| --- | --- | --- |
+| stock `Gemma3ForCausalLM` | -20.904766 | -- |
+| `alpha=0`, recirculating from the first decode step only | **-20.904766** | **0.0** |
+| `alpha=0`, also recirculating the last prompt token | -21.368195 | 2.16 |
+| `alpha=0.16` | -20.796144 | 0.18 |
+
+The second row is the check that matters: with `alpha=0` pass 2 is a pure
+recomputation, so reproducing the unmodified engine *bit for bit* over every
+token exercises the slot overwrite, the positions, the masks and the
+metadata replan at once.
+
+Instrumenting the rewrite itself (`SGLANG_RECIRC_DEBUG_KV=1`) shows how the
+third row arises.  The relative change pass 2 makes to the K it overwrites, at
+`alpha=0`:
+
+| pass-2 step | rewrites a token last written by | relative K change |
+| --- | --- | --- |
+| 1 | the batched prefill (extend kernel) | 7.6e-3 |
+| 2, 3, 4 | a single-row decode pass | **0.0** |
+
+So the rewrite is exact whenever it recomputes through the same kernel, and
+differs at bf16 rounding scale across the prefill/decode kernel boundary.  That
+tiny difference is enough to flip a greedy token, after which the two
+continuations diverge and per-token differences stop being comparable -- which is
+what the 2.16 above really measures.  Two consequences:
+
+* recirculating the last prompt token is left off by default
+  (`SGLANG_RECIRC_FROM_PREFILL=0` for exact parity; `=1` to enable);
+* token-level parity across different kernel paths is not attainable in bf16, so
+  quality must be judged on aggregate perplexity over many tokens, as the
+  HuggingFace sweeps do, not on individual continuations.
+
+For the same reason pass 2 re-enters layer `dest+1` with the *pair*
+(`hidden`, `residual`) that pass 1 left, pushing the whole perturbation into the
+residual half.  Re-entering with a pre-summed tensor takes Gemma3's plain-norm
+path instead of its fused add-norm path; that alone cost exact parity at
+`alpha=0` (the earlier version differed by ~1.2e-2 relative on every rewrite).
+
 ## Status
 
 Implemented: `python/sglang/srt/models/gemma3_recirculation.py`
