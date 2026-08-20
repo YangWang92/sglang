@@ -315,9 +315,10 @@ and the ratio as the number of interest.
 The stock engine, in its own process, prefills the same prompt in 0.115 s (8908
 tok/s), which is the same number and confirms the in-process baseline.
 
-543x looks alarming and is not really a surprise: the walk performs 42 layer
-evaluations per token (21 rewritten twice) against the batched prefill's 26, so
-only 1.6x of it is arithmetic.  The other ~330x is batch size 1.  A batched
+543x looks alarming and is not really a surprise: the walk performs 47 layer
+evaluations per token -- the 21 above the destination twice, plus the 5 below it
+once -- against the batched prefill's 26, so only 1.8x of it is arithmetic.  The
+other ~300x is batch size 1.  A batched
 prefill saturates the GPU with one wide GEMM per layer; the walk issues 2048
 single-row forwards, each one launch-bound and each one re-planning attention
 metadata twice.  The per-token rate makes this concrete: 17.1 tok/s of walking
