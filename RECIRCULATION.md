@@ -13,12 +13,12 @@ destination layer `d` and a source layer `s > d`.  For each decoded token `t`:
 The refined K/V is the only channel through which recirculation changes the
 output.
 
-## Why two single-row forwards, not one fused two-row step
+## Why two single-row forwards for decode
 
 Pass 2 must complete before pass 1, because pass 1 has to read the K/V that pass
-2 writes.  Given that ordering, neither pass ever needs more than one query row
-per sequence, so the whole thing fits sglang's ordinary decode shape and needs
-none of the multi-token machinery:
+2 writes.  In decode that forces two separate forwards: neither pass ever needs
+more than one query row per sequence, so the whole thing fits sglang's ordinary
+decode shape and needs none of the multi-token machinery:
 
 | | pass 2 | pass 1 |
 | --- | --- | --- |
@@ -28,12 +28,11 @@ none of the multi-token machinery:
 | `out_cache_loc` | the **existing** slot of `t-1`, read from `req_to_token` | the new slot for `t` |
 | logits | discarded | used |
 
-A fused two-row step would have to change query width in the middle of the
-stack, which sglang cannot do: attention metadata is planned once per forward,
-`out_cache_loc` is one tensor for all layers, and Gemma3's RoPE is computed once
-from `positions`.  It would also need `TARGET_VERIFY` and a custom mask.  Fusing
-is a later optimisation, worth roughly one kernel-launch wave per step; it is not
-needed for correctness.
+A fused two-row *decode* step would have to change query width in the middle of
+the stack, which sglang cannot do: attention metadata is planned once per
+forward, `out_cache_loc` is one tensor for all layers, and Gemma3's RoPE is
+computed once from `positions`.  Prefill is different -- see below.
+
 
 ## Why overwriting a used KV slot is safe here
 
@@ -99,10 +98,14 @@ once by pass 1 and never refined.  Those layers can therefore be computed for th
 whole prompt in one ordinary extend pass and only the upper part walked, which is
 what `SGLANG_RECIRC_PREFILL` selects:
 
-* `batched_lower` (**the default, and the strategy every number below uses**) --
-  layers `0..d` batched, `d+1..L-1` walked.  This is the same split as
+* `batched_lower` (**the default**) -- layers `0..d` batched, `d+1..L-1`
+  walked as two one-row decode forwards per token.  This is the same split as
   `_prefill_lower` in `recirc/gemma3.py`, and it leaves layers `0..d`
-  bit-identical to the stock engine.
+  bit-identical to the stock engine.  The one-window numbers in Prefill
+  verification use this strategy.
+* `fused` -- same batched lower stack, then one two-row *extend* forward per
+  prompt token instead of two one-row decode forwards.  About 2x the walking
+  rate; gives up the bit-exact rewrite (see below).
 * `sequential` -- every layer walked, one token at a time.  Simpler, and the
   reference against which the shortcut was checked; 7% slower at `d=4`, and it
   pushes layers `0..d` through the decode kernel as well.
@@ -119,6 +122,27 @@ forward wrote.  Sliding-window layers need no special handling -- the backend
 re-derives the window from `seq_lens` at each of the two metadata plans per token,
 and the layer's own `is_sliding` flag still picks the local RoPE -- and the first
 token, having no predecessor, simply skips pass 2.
+
+## Fused two-row prefill
+
+During prefill a fused step *is* possible, unlike in decode.  A two-row extend
+batch with `extend_seq_lens=2` and prefix `t-1` already has the causal mask the
+two passes need: row 0 is token `t-1` (pass 2, rewriting the slot it already
+owns), row 1 is token `t` (pass 1).  Row 1 reads row 0's refined K/V out of the
+current chunk rather than out of the cache, so no custom mask and no
+`TARGET_VERIFY` are required.  Layers `0..dest` stay in the one batched extend
+that `batched_lower` already uses.
+
+What this gives up is the bit-exact rewrite.  The extend kernel splits a
+token's history between the cached prefix and the current chunk, and that split
+is not the same on the step that first computes a token as on the step that
+rewrites it, so the two evaluations round differently even at `alpha=0`.  The
+one-row walks keep the rewrite exact because both evaluations use the same
+decode kernel and the same `seq_lens`.  Quality is judged on aggregate
+perplexity either way.
+
+`SGLANG_RECIRC_PREFILL=fused` selects this.  `batched_lower` remains the
+default and the strategy the verification tables use.
 
 ## Parity test
 
@@ -311,6 +335,8 @@ and the ratio as the number of interest.
 | `prefill=off` (an ordinary batched extend) | 0.110 | 9309 | 1.00x |
 | `batched_lower`, `alpha=0.16` | 59.8 | 17.1 | **543x slower** |
 | `sequential`, `alpha=0.16` | 64.1 | 16.0 | 583x slower |
+| `fused`, `alpha=0.16` | 29.8 | **34.4** | **271x slower** |
+| `fused`, `alpha=0` | 33.0 | 31.0 | 300x slower |
 
 The stock engine, in its own process, prefills the same prompt in 0.115 s (8908
 tok/s), which is the same number and confirms the in-process baseline.
@@ -327,11 +353,33 @@ runs at decode speed, which is what it is, and slightly faster because pass 1
 skips the five batched layers below the destination.
 
 Batching layers `0..dest` buys 7%, close to the 5/47 = 11% of layer evaluations it
-removes.  The large win still on the table is fusing pass 2 and pass 1 into one
-two-row extend forward, which would halve the launches and the metadata plans;
-during prefill that is actually possible, unlike in decode, because a two-row
-extend batch with `extend_seq_lens=2` and prefix `t-1` gives exactly the causal
-mask the two passes need.
+removes.  Fusing the two passes halves the remaining launches and metadata
+plans and lands at 34.4 tok/s -- 2.0x `batched_lower`, still 271x a stock
+batched prefill.  The leftover is still batch size 1: 1024 two-row forwards,
+each one launch-bound.  Batching more than one request is the next win.
+
+Fused times above are one 1024-token arXiv window (window 0); windows 1 and 2
+at `alpha=0.16` were 32.5 and 33.7 tok/s.  `alpha=0` is a few tok/s slower
+because the mix is a no-op but the two-row forward still runs.
+
+## Engine perplexity, 48 windows
+
+Same arXiv cache, first 48 windows, 1023 scored tokens each.  sglang baseline
+is `prefill=off, alpha=0` (bit-identical to the stock engine); HuggingFace
+baseline is the ordinary parallel forward.  Recirculation is
+`dest=4, source=11, alpha=0.16, scheme=convex_ratio`.
+
+| | baseline ppl | recirc ppl | reduction | 95% paired CI | wins |
+| --- | --- | --- | --- | --- | --- |
+| HuggingFace | 16.0485 | 15.0405 | **+6.28%** | [3.73, 8.93] | -- |
+| sglang `batched_lower` | 16.0474 | 15.0381 | **+6.29%** | [3.74, 8.97] | -- |
+
+Paired difference HF − sglang: **−0.008%**, CI [−0.14, +0.12].  The engine
+reproduces the HuggingFace effect to well inside window noise.  The fused
+strategy was not the arm on this 48-window run -- `batched_lower` is the
+verified default -- but three fused windows at `alpha=0.16` already agreed
+with `batched_lower` on the *effect* of recirculation to the same order as
+the two implementations agree with each other.
 
 ## Decode cost
 
@@ -360,7 +408,9 @@ Implemented: `python/sglang/srt/models/gemma3_recirculation.py`
 one process sweep configurations; loading the checkpoint took twenty minutes on a
 contended machine, so this is what made the verification above affordable.
 
-Not yet done: CUDA-graph capture of the two-pass step (needs eager mode for now),
-fusing the two passes into one two-row extend forward during prefill,
-recirculating a chunked or radix-cached prompt, batching more than one request,
-and Gemma4 (whose K/V sharing means only `dest < 14` can have any effect at all).
+Prefill strategies: `off`, `sequential`, `batched_lower` (default), `fused`.
+
+Not yet done: CUDA-graph capture of the two-pass decode step (needs eager mode
+for now; decode remains 13.7 vs 27.6 tok/s at dest=4), recirculating a chunked
+or radix-cached prompt, batching more than one request, and Gemma4 (whose K/V
+sharing means only `dest < 14` can have any effect at all).
