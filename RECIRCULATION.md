@@ -114,14 +114,14 @@ what `SGLANG_RECIRC_PREFILL` selects:
 
 ### What a recirculated prefill requires
 
-The walk rewrites history, so it has to own all of it: one request at a time and
-the whole prompt in one uncached chunk (`--max-running-requests 1`,
-`--disable-radix-cache`, `--chunked-prefill-size -1`).  Both conditions are
-checked and raise, rather than silently recirculating against K/V some other
-forward wrote.  Sliding-window layers need no special handling -- the backend
-re-derives the window from `seq_lens` at each of the two metadata plans per token,
-and the layer's own `is_sliding` flag still picks the local RoPE -- and the first
-token, having no predecessor, simply skips pass 2.
+The walk rewrites history, so it has to own all of it: the whole prompt in one
+uncached chunk (`--disable-radix-cache`, `--chunked-prefill-size -1`).  A
+non-zero prefix is rejected unless every request is a one-token chunk, which
+is the scheduler doing the walk for us and is handled as decode.  Prompts in
+one batch must be equal length.  Sliding-window layers need no special
+handling -- the backend re-derives the window from `seq_lens` at each
+metadata plan, and the layer's own `is_sliding` flag still picks the local
+RoPE -- and the first token, having no predecessor, simply skips pass 2.
 
 ## Fused two-row prefill
 
@@ -355,8 +355,8 @@ skips the five batched layers below the destination.
 Batching layers `0..dest` buys 7%, close to the 5/47 = 11% of layer evaluations it
 removes.  Fusing the two passes halves the remaining launches and metadata
 plans and lands at 34.4 tok/s -- 2.0x `batched_lower`, still 271x a stock
-batched prefill.  The leftover is still batch size 1: 1024 two-row forwards,
-each one launch-bound.  Batching more than one request is the next win.
+batched prefill.  The leftover at B=1 is still 1024 two-row forwards, each
+one launch-bound; that is what multi-request batching removes.
 
 Fused times above are one 1024-token arXiv window (window 0); windows 1 and 2
 at `alpha=0.16` were 32.5 and 33.7 tok/s.  `alpha=0` is a few tok/s slower
@@ -393,11 +393,48 @@ deployment; the ratio is the meaningful number):
 | recirculation, dest=4 source=11 | 13.7 | **2.02x slower** |
 
 Pass 2 re-runs 21 of the 26 layers, so the floor for this destination is
-47/26 = 1.81x; the extra 12% is the per-step metadata replan and the extra
-kernel launches, neither of which is fundamental.  dest=4 is the most expensive
-useful setting -- cost falls as the destination deepens, while the quality gain
-also falls, so the trade-off is tunable.  Capturing the two-pass step in a CUDA
-graph is the obvious next win.
+47/26 = 1.81x.  At B=1 the extra 12% was the per-step metadata replan; once
+several requests share that replan the ratio sits on the floor (1.80x at
+B=1 in the batching sweep below, 1.84x at B=16).  dest=4 is the most
+expensive useful setting -- cost falls as the destination deepens, while the
+quality gain also falls, so the trade-off is tunable.  Capturing the
+two-pass step in a CUDA graph is the remaining single-request win.
+
+## Multi-request batching
+
+Decode already had one query row per sequence.  The only change is that pass
+2 is no longer all-or-nothing: it runs on the sub-batch of sequences whose
+snapshot is valid (they have a token `t-1`), and pass 1 still runs on
+everyone.  Snapshots stay keyed by `req_pool_index`.
+
+Prefill advances B equal-length windows together.  Each step is a B-row
+1-token chunk -- the same shape the scheduler would assemble if it chunked
+one token per request -- or, under `fused`, a B-request 2-token extend.
+Layers `0..dest` stay one batched extend across all B prompts.
+
+`alpha=0`, `fused`, four 64-token arXiv windows: a B=4 forward matched four
+B=1 forwards to max |dNLL| = 1.5e-2 (bf16; the known extend/decode seam),
+and the four windows took the same wall time as one (1.87 s vs 1.84 s).
+
+Throughput, 256-token windows, `fused` `alpha=0`, dest=4, eager triton,
+GPU 3, best of two.  Decode generates 64 new tokens from an 8-token prefix
+so prefill is not on the clock.
+
+| B | recirc prefill | stock prefill | recirc decode | stock decode |
+| --- | --- | --- | --- | --- |
+| 1 | 37.4 | 3628 | 16.5 | 29.7 |
+| 4 | 148.1 | 13954 | 63.3 | 115.3 |
+| 8 | 293.8 | 27836 | 125.8 | 233.8 |
+| 16 | **585.2** | 40996 | **250.3** | 460.8 |
+
+Prefill 15.6x and decode 15.2x from B=1 to B=16 -- essentially linear.
+Decode vs stock is 1.80-1.84x, the arithmetic floor.  Prefill vs stock is
+still 70-97x because stock is one wide GEMM; B only amortises the walk's
+launches, it does not make the walk a GEMM.
+
+TP=2 on `gemma-3-1b-pt` was not run: only GPU 3 was free (27B held 0-2;
+GPU 4 had 31 GiB occupied and no process).  sglang refused
+`CUDA_VISIBLE_DEVICES=3,4` at the TP memory-balance check.
 
 ## Status
 
@@ -410,7 +447,11 @@ contended machine, so this is what made the verification above affordable.
 
 Prefill strategies: `off`, `sequential`, `batched_lower` (default), `fused`.
 
-Not yet done: CUDA-graph capture of the two-pass decode step (needs eager mode
-for now; decode remains 13.7 vs 27.6 tok/s at dest=4), recirculating a chunked
-or radix-cached prompt, batching more than one request, and Gemma4 (whose K/V
-sharing means only `dest < 14` can have any effect at all).
+Multi-request batching is in: decode sub-batches pass 2, prefill walks B
+equal-length prompts together.  At B=16, fused prefill is 585 tok/s and
+decode is 250 tok/s (1.84x stock, the arithmetic floor).
+
+Not yet done: CUDA-graph capture of the two-pass decode step, recirculating
+a radix-cached or unequal-length / wide-chunked prompt, TP (blocked on a
+second free GPU), and Gemma4 (whose K/V sharing means only `dest < 14` can
+have any effect at all).

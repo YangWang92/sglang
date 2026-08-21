@@ -23,8 +23,9 @@ setting:
 
 Requires ``--disable-radix-cache`` (pass 2 mutates history, which must not be
 shared) and ``--disable-cuda-graph`` (the two-pass step is not captured yet).
-Recirculated prefill additionally needs one request at a time and an unchunked,
-uncached prompt.
+Recirculated prefill needs an uncached prompt (``--chunked-prefill-size -1``)
+so the walk owns the history it refines.  Several equal-length prompts may
+share a forward: at each token the B sequences advance together.
 """
 
 from __future__ import annotations
@@ -290,6 +291,7 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         overwrites rather than appends.
         """
         fb = copy.copy(forward_batch)
+        fb.forward_mode = ForwardMode.DECODE
         fb.positions = forward_batch.positions - 1
         fb.seq_lens = forward_batch.seq_lens - 1
         fb.seq_lens_cpu = (
@@ -306,32 +308,68 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         fb.return_logprob = False
         return fb
 
+    def _select_decode_rows(
+        self, forward_batch: ForwardBatch, mask: torch.Tensor
+    ) -> ForwardBatch:
+        """Keep the decode rows where ``mask`` is true (one row per sequence).
+
+        Used so pass 2 can run on the subset of a mixed batch that already has
+        a previous token, rather than requiring the whole batch to be ready.
+        """
+        idx = mask.nonzero(as_tuple=True)[0]
+        fb = copy.copy(forward_batch)
+        fb.batch_size = int(idx.numel())
+        fb.input_ids = (
+            None if forward_batch.input_ids is None else forward_batch.input_ids[idx]
+        )
+        fb.positions = forward_batch.positions[idx]
+        fb.seq_lens = forward_batch.seq_lens[idx]
+        fb.seq_lens_cpu = (
+            None
+            if forward_batch.seq_lens_cpu is None
+            else forward_batch.seq_lens_cpu[idx]
+        )
+        fb.seq_lens_sum = int(fb.seq_lens.sum().item())
+        fb.req_pool_indices = forward_batch.req_pool_indices[idx]
+        fb.out_cache_loc = forward_batch.out_cache_loc[idx]
+        if forward_batch.orig_seq_lens is not None:
+            fb.orig_seq_lens = forward_batch.orig_seq_lens[idx]
+        fb._attn_output = None
+        return fb
+
     def _prompt_token_batch(
         self,
         forward_batch: ForwardBatch,
         positions: torch.Tensor,
-        idx: int,
+        token_rows: torch.Tensor,
         kv_lens: torch.Tensor,
         kv_lens_cpu: Optional[torch.Tensor],
     ) -> ForwardBatch:
-        """A decode-shaped batch holding prompt token ``idx`` alone.
+        """A decode-shaped batch holding one prompt token per sequence.
 
-        Both passes of the prompt walk use this, so pass 2 of token ``idx``
-        rebuilds *exactly* the batch pass 1 of token ``idx`` ran with -- same
-        positions, same ``seq_lens``, same slot.  At ``alpha=0`` that makes the
-        rewrite a bit-identical recomputation rather than merely a close one.
+        ``token_rows`` indexes the concatenated prompt tokens -- one entry per
+        request, all at the same offset ``t`` when the prompts are equal
+        length.  Both passes of the walk use this, so pass 2 of token ``t-1``
+        rebuilds *exactly* the batch pass 1 of token ``t-1`` ran with -- same
+        positions, same ``seq_lens``, same slots.  At ``alpha=0`` that makes
+        the rewrite a bit-identical recomputation rather than merely a close
+        one.
         """
         fb = copy.copy(forward_batch)
         fb.forward_mode = ForwardMode.DECODE
+        fb.batch_size = int(token_rows.numel())
         fb.input_ids = (
-            None if forward_batch.input_ids is None
-            else forward_batch.input_ids[idx : idx + 1]
+            None
+            if forward_batch.input_ids is None
+            else forward_batch.input_ids[token_rows]
         )
-        fb.positions = positions[idx : idx + 1]
-        fb.seq_lens = kv_lens[idx : idx + 1]
-        fb.seq_lens_cpu = None if kv_lens_cpu is None else kv_lens_cpu[idx : idx + 1]
-        fb.seq_lens_sum = idx + 1
-        fb.out_cache_loc = forward_batch.out_cache_loc[idx : idx + 1]
+        fb.positions = positions[token_rows]
+        fb.seq_lens = kv_lens[token_rows]
+        fb.seq_lens_cpu = (
+            None if kv_lens_cpu is None else kv_lens_cpu[token_rows.cpu()]
+        )
+        fb.seq_lens_sum = int(fb.seq_lens.sum().item())
+        fb.out_cache_loc = forward_batch.out_cache_loc[token_rows]
         fb.extend_seq_lens = None
         fb.extend_prefix_lens = None
         fb.extend_start_loc = None
@@ -348,37 +386,57 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         positions: torch.Tensor,
         kv_lens: torch.Tensor,
         kv_lens_cpu: Optional[torch.Tensor],
-        prefix_lens: torch.Tensor,
-        row_counts: torch.Tensor,
-        start_loc: torch.Tensor,
+        seq_start: torch.Tensor,
         lo: int,
         hi: int,
     ) -> ForwardBatch:
-        """An extend batch whose fresh rows are prompt tokens ``lo..hi-1``.
+        """An extend batch whose fresh rows are tokens ``lo..hi-1`` of every sequence.
 
-        The prefix stops at ``lo``, which is the point: token ``lo`` then sits in
-        the current chunk rather than in the cached prefix, and the extend
-        kernel's own causal mask over the chunk is exactly the mask a fused
-        two-row step needs.
+        ``seq_start[i]`` is where request ``i`` begins in the concatenated
+        prompt.  The prefix of each sequence stops at ``lo``, so token ``lo``
+        sits in the current chunk rather than in the cached prefix, and the
+        extend kernel's own causal mask over the chunk is exactly the mask a
+        fused two-row step needs.  B sequences therefore advance together:
+        one 1-or-2-token chunk per request, packed as a B-request extend.
         """
+        bs = forward_batch.batch_size
         rows = hi - lo
+        offs = torch.arange(lo, hi, device=seq_start.device)
+        token_rows = (seq_start.unsqueeze(1) + offs).reshape(-1)
         fb = copy.copy(forward_batch)
         fb.input_ids = (
             None
             if forward_batch.input_ids is None
-            else forward_batch.input_ids[lo:hi]
+            else forward_batch.input_ids[token_rows]
         )
-        fb.positions = positions[lo:hi]
-        fb.seq_lens = kv_lens[hi - 1 : hi]
-        fb.seq_lens_cpu = None if kv_lens_cpu is None else kv_lens_cpu[hi - 1 : hi]
-        fb.seq_lens_sum = hi
-        fb.out_cache_loc = forward_batch.out_cache_loc[lo:hi]
-        fb.extend_prefix_lens = prefix_lens[lo : lo + 1]
-        fb.extend_prefix_lens_cpu = [lo]
-        fb.extend_seq_lens = row_counts[rows : rows + 1]
-        fb.extend_seq_lens_cpu = [rows]
-        fb.extend_start_loc = start_loc
-        fb.extend_num_tokens = rows
+        fb.positions = positions[token_rows]
+        last = seq_start + (hi - 1)
+        fb.seq_lens = kv_lens[last]
+        fb.seq_lens_cpu = None if kv_lens_cpu is None else kv_lens_cpu[last.cpu()]
+        fb.seq_lens_sum = int(bs * hi)
+        fb.out_cache_loc = forward_batch.out_cache_loc[token_rows]
+        fb.extend_prefix_lens = torch.full(
+            (bs,),
+            lo,
+            dtype=forward_batch.extend_prefix_lens.dtype,
+            device=seq_start.device,
+        )
+        fb.extend_prefix_lens_cpu = [lo] * bs
+        fb.extend_seq_lens = torch.full(
+            (bs,),
+            rows,
+            dtype=forward_batch.extend_seq_lens.dtype,
+            device=seq_start.device,
+        )
+        fb.extend_seq_lens_cpu = [rows] * bs
+        fb.extend_start_loc = torch.arange(
+            0,
+            bs * rows,
+            rows,
+            dtype=forward_batch.extend_start_loc.dtype,
+            device=seq_start.device,
+        )
+        fb.extend_num_tokens = bs * rows
         fb.extend_logprob_start_lens_cpu = None
         # Copied from the whole-prompt batch, where it is sized for the entire
         # prompt; the extend path writes attention output straight into it, so a
@@ -493,11 +551,24 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         snaps = self._snaps()
         is_decode = forward_batch.forward_mode.is_decode()
 
-        if is_decode:
+        # One-token-per-request extend is the chunked-prefill shape: B sequences
+        # each contributing a single fresh row.  Pass 2 then looks the same as
+        # decode -- one query row per sequence that already has a predecessor.
+        one_token_extend = (
+            (not is_decode)
+            and forward_batch.extend_seq_lens is not None
+            and bool((forward_batch.extend_seq_lens == 1).all())
+        )
+        if is_decode or one_token_extend:
             live = snaps.valid[forward_batch.req_pool_indices]
-            if bool(live.all()):
-                pass2 = self._pass2_batch(forward_batch)
-                rows = forward_batch.req_pool_indices
+            if bool(live.any()):
+                src = (
+                    forward_batch
+                    if bool(live.all())
+                    else self._select_decode_rows(forward_batch, live)
+                )
+                pass2 = self._pass2_batch(src)
+                rows = src.req_pool_indices
                 # Attention metadata is planned per forward, so pass 2 needs its
                 # own plan and pass 1 needs the original restored afterwards.
                 backend = get_attn_backend()
@@ -506,15 +577,6 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                     pass2, snaps.hidden[rows], snaps.residual[rows], snaps.source[rows]
                 )
                 backend.init_forward_metadata(forward_batch)
-            elif bool(live.any()):
-                # Mixed batch: some requests are on their first decode step.  Not
-                # handled yet -- sglang may batch them together, so bail loudly
-                # rather than silently skipping recirculation for the batch.
-                raise NotImplementedError(
-                    "recirculation prototype needs every request in a decode batch "
-                    "to have a previous token; run with one request or "
-                    "--max-running-requests 1"
-                )
 
         hidden_states = (
             self.model.embed_tokens(input_ids) if input_embeds is None else input_embeds
@@ -559,15 +621,19 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         z_hidden: torch.Tensor,
         z_residual: torch.Tensor,
         finals: torch.Tensor,
+        seq_start: torch.Tensor,
+        n: int,
     ):
         """One two-row extend forward per prompt token instead of two one-row ones.
 
-        Row 0 is token ``t-1`` (pass 2, rewriting the slot it already owns), row 1
-        is token ``t`` (pass 1).  The extend kernel's ordinary causal mask over
-        the current chunk is already exactly right -- row 0 sees the prefix and
-        itself, row 1 additionally sees row 0 -- so no custom mask is needed, and
-        row 1 reads row 0's refined K/V straight out of the chunk rather than out
-        of the cache.  The order is forced by that mask and cannot be swapped.
+        For each sequence, row 0 is token ``t-1`` (pass 2, rewriting the slot it
+        already owns) and row 1 is token ``t`` (pass 1).  B sequences advance
+        together, so the batch is B requests of a 1-or-2-token chunk.  The
+        extend kernel's ordinary causal mask over each chunk is already exactly
+        right -- row 0 sees the prefix and itself, row 1 additionally sees row
+        0 -- so no custom mask is needed, and row 1 reads row 0's refined K/V
+        straight out of the chunk rather than out of the cache.  The order is
+        forced by that mask and cannot be swapped.
 
         What this gives up is the bit-exact rewrite: the kernel splits a token's
         history between the cached prefix and the current chunk, and that split
@@ -577,24 +643,7 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         cfg = self.recirc
         backend = get_attn_backend()
         num_layers = len(self.model.layers)
-        n = positions.shape[0]
-        # Pre-built so each step's batch is a slice rather than one of several
-        # thousand one-element allocations on the critical path.
-        prefix_lens = torch.arange(
-            n,
-            dtype=forward_batch.extend_prefix_lens.dtype,
-            device=positions.device,
-        )
-        row_counts = torch.arange(
-            3,
-            dtype=forward_batch.extend_seq_lens.dtype,
-            device=positions.device,
-        )
-        start_loc = torch.zeros(
-            1,
-            dtype=forward_batch.extend_start_loc.dtype,
-            device=positions.device,
-        )
+        bs = forward_batch.batch_size
 
         source = None
         for t in range(n):
@@ -603,28 +652,28 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                 positions,
                 kv_lens,
                 kv_lens_cpu,
-                prefix_lens,
-                row_counts,
-                start_loc,
+                seq_start,
                 max(t - 1, 0),
                 t + 1,
             )
             backend.init_forward_metadata(batch)
             if t == 0:
                 # No predecessor to recirculate, so this step is one plain row.
-                hidden = z_hidden[0:1].clone()
-                residual = z_residual[0:1].clone()
+                hidden = z_hidden[seq_start].clone()
+                residual = z_residual[seq_start].clone()
                 before = None
             else:
-                delta = self._mix_delta(
-                    z_hidden[t - 1 : t], z_residual[t - 1 : t], source
-                )
-                hidden = torch.cat((z_hidden[t - 1 : t], z_hidden[t : t + 1]))
-                residual = torch.cat(
-                    (z_residual[t - 1 : t] + delta, z_residual[t : t + 1])
-                )
+                prev = seq_start + (t - 1)
+                cur = seq_start + t
+                delta = self._mix_delta(z_hidden[prev], z_residual[prev], source)
+                hidden = torch.stack(
+                    (z_hidden[prev], z_hidden[cur]), dim=1
+                ).reshape(bs * 2, -1)
+                residual = torch.stack(
+                    (z_residual[prev] + delta, z_residual[cur]), dim=1
+                ).reshape(bs * 2, -1)
                 before = (
-                    self._read_kv(batch.out_cache_loc[:1])
+                    self._read_kv(batch.out_cache_loc[0::2])
                     if cfg.debug_kv
                     else None
                 )
@@ -638,13 +687,15 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                 capture=(cfg.source,),
             )
             if before is not None:
-                self._note_kv(self._kv_delta(before, batch.out_cache_loc[:1]))
+                self._note_kv(self._kv_delta(before, batch.out_cache_loc[0::2]))
             out, _ = self.model.norm(hidden, residual)
-            finals[t : t + 1] = out[-1:]
+            finals[seq_start + t] = out.view(bs, -1, out.shape[-1])[:, -1]
             h_s, r_s = captured[cfg.source]
-            source = (h_s if r_s is None else h_s + r_s)[-1:]
+            src = h_s if r_s is None else h_s + r_s
+            source = src.view(bs, -1, src.shape[-1])[:, -1]
 
-        return z_hidden[n - 1 : n], z_residual[n - 1 : n], source
+        last = seq_start + (n - 1)
+        return z_hidden[last], z_residual[last], source
 
     def _forward_recirculated_prefill(
         self,
@@ -653,45 +704,59 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor,
     ):
-        """Walk the prompt one token at a time, recirculating as decode does.
+        """Walk every prompt together, one token per step, recirculating as decode does.
 
         Layers ``0..dest`` are never rewritten by pass 2, so under
-        ``batched_lower`` and ``fused`` they are computed for the whole prompt in
+        ``batched_lower`` and ``fused`` they are computed for the whole batch in
         one extend pass -- bit-identical to the stock engine -- and only layers
         ``dest+1..L-1`` are walked.  ``sequential`` walks every layer instead and
         exists as the simpler reference for that shortcut.  ``fused`` then walks
         with one two-row forward per token rather than two one-row ones; see
-        ``_walk_fused``.
+        ``_walk_fused``.  B equal-length prompts advance together: each step is
+        a B-row (or 2B-row fused) chunk.
         """
         cfg = self.recirc
         snaps = self._snaps()
         backend = get_attn_backend()
         num_layers = len(self.model.layers)
 
-        if forward_batch.batch_size != 1:
-            raise NotImplementedError(
-                "recirculated prefill walks one request at a time; run with "
-                "--max-running-requests 1"
-            )
         prefix = forward_batch.extend_prefix_lens_cpu
+        ext = forward_batch.extend_seq_lens_cpu
         if prefix is not None and any(int(p) != 0 for p in prefix):
-            # A cached or previously-chunked prefix was written by some other
-            # forward, so this walk cannot own the whole history it refines.
+            # A 1-token chunk with a non-zero prefix is the scheduler doing the
+            # walk for us; treat it as decode.  Anything wider is a prefix this
+            # walk did not write, so we cannot own the history we would refine.
+            if ext is not None and all(int(e) == 1 for e in ext):
+                return self._forward_one_row_per_sequence(
+                    input_ids, positions, forward_batch, input_embeds
+                )
             raise NotImplementedError(
                 "recirculated prefill needs the whole prompt in one uncached "
                 "chunk; run with --disable-radix-cache and "
                 "--chunked-prefill-size -1"
             )
+        if forward_batch.extend_seq_lens is None:
+            raise NotImplementedError(
+                "recirculated prefill needs extend_seq_lens on the batch"
+            )
+        if not bool(
+            (forward_batch.extend_seq_lens == forward_batch.extend_seq_lens[:1]).all()
+        ):
+            raise NotImplementedError(
+                "recirculated prefill batches only equal-length prompts; "
+                "pad or group windows of the same length"
+            )
 
         embeds = (
             self.model.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
-        n = embeds.shape[0]
+        n = int(forward_batch.extend_seq_lens[0].item())
+        seq_start = forward_batch.extend_start_loc
         kv_lens = (positions + 1).to(forward_batch.seq_lens.dtype)
         kv_lens_cpu = (
             None
             if forward_batch.seq_lens_cpu is None
-            else torch.arange(1, n + 1, dtype=forward_batch.seq_lens_cpu.dtype)
+            else (positions.to("cpu") + 1).to(forward_batch.seq_lens_cpu.dtype)
         )
 
         batched_lower = cfg.prefill == PREFILL_BATCHED_LOWER
@@ -718,26 +783,27 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                 z_hidden,
                 z_residual,
                 finals,
+                seq_start,
+                n,
             )
         else:
             prev = None
             for t in range(n):
+                rows = seq_start + t
                 if prev is not None:
                     pass2 = self._prompt_token_batch(
-                        forward_batch, positions, t - 1, kv_lens, kv_lens_cpu
+                        forward_batch, positions, seq_start + (t - 1),
+                        kv_lens, kv_lens_cpu,
                     )
                     backend.init_forward_metadata(pass2)
                     self._pass2(pass2, *prev)
 
                 pass1 = self._prompt_token_batch(
-                    forward_batch, positions, t, kv_lens, kv_lens_cpu
+                    forward_batch, positions, rows, kv_lens, kv_lens_cpu
                 )
                 backend.init_forward_metadata(pass1)
                 if batched_lower:
-                    dest_pair = (
-                        z_hidden[t : t + 1].clone(),
-                        z_residual[t : t + 1].clone(),
-                    )
+                    dest_pair = (z_hidden[rows].clone(), z_residual[rows].clone())
                     hidden, residual, captured = self._run_layers(
                         cfg.dest + 1,
                         num_layers,
@@ -751,7 +817,7 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                     hidden, residual, captured = self._run_layers(
                         0,
                         num_layers,
-                        embeds[t : t + 1].clone(),
+                        embeds[rows].clone(),
                         None,
                         pass1.positions,
                         pass1,
@@ -760,7 +826,7 @@ class Gemma3RecirculationForCausalLM(Gemma3ForCausalLM):
                     h_d, r_d = captured[cfg.dest]
                     dest_pair = (h_d, torch.zeros_like(h_d) if r_d is None else r_d)
                 out, _ = self.model.norm(hidden, residual)
-                finals[t : t + 1] = out
+                finals[rows] = out
                 h_s, r_s = captured[cfg.source]
                 prev = (
                     dest_pair[0],
